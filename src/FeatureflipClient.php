@@ -322,9 +322,11 @@ final class FeatureflipClient
      * Octane::tick('featureflip', fn () => $client->refresh())->seconds(10);
      * ```
      *
-     * Honours the poll interval and the failure backoff exactly as the
-     * automatic path does, so calling it on a tight tick costs nothing when
-     * there is nothing to do.
+     * It fetches once the configuration is at least half a poll interval old
+     * and honours the failure backoff, so a tight tick costs nothing when
+     * there is nothing to do. Tick at least three times per poll interval, and use a
+     * cache every worker shares: Octane on Swoole runs ticks in a separate
+     * process, and the workers pick the result up from that cache.
      */
     public function refresh(): void
     {

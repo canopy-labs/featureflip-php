@@ -116,9 +116,17 @@ requests than inside one, call `refresh()` from your worker's tick hook:
 Octane::tick('featureflip', fn () => $client->refresh())->seconds(10);
 ```
 
-`refresh()` honours the poll interval and the failure backoff, so a tick that
-finds nothing due does no work. With `pollInterval: 0` every tick is due, so
-pick an interval that matches how quickly you need changes to land.
+`refresh()` fetches once the configuration is at least half a poll interval old,
+so a tick that runs at least three times per poll interval (every 10 seconds with
+the default of 30) gets there before any request has to. It honours the failure
+backoff, and a tick that finds nothing due does no work. With `pollInterval: 0`
+every tick is due, so pick an interval that matches how quickly you need changes
+to land.
+
+Octane on Swoole runs ticks in a separate task worker. The workers serving
+requests pick up what it fetched from the PSR-16 cache, so give the client a
+cache they all share, such as Redis or Memcached. An in-memory array cache isn't
+shared, and each worker would keep fetching for itself.
 
 ### Readiness
 

@@ -7,6 +7,20 @@
      alone fails the build. What it cannot see is a tag cut without touching
      either file: the publish workflow takes the version from the tag, so the
      notes would stay under "Unreleased" while that version ships. -->
+## 3.9.0 — 2026-12-22
+
+### Added
+
+- A benchmark you can run from this repository: `php benchmarks/evaluation.php`. It times in-process flag evaluation on five flags, from a plain boolean to one gated on prerequisites, and prints the median and p99 for each. Results are at https://featureflip.io/docs/sdks/benchmarks/.
+
+### Changed
+
+- `refresh()` now fetches once the configuration is at least half a poll interval old, instead of waiting for the whole interval to pass. A worker tick that runs at least three times per poll interval therefore fetches before a request has to. Evaluations still refresh at the full `pollInterval`.
+
+### Fixed
+
+- A persistent worker (Octane, RoadRunner, FrankenPHP, Swoole) now checks the shared cache before it fetches, and uses a newer configuration another process has already stored there. Before this, each worker fetched for itself, so calling `refresh()` from an Octane tick on Swoole, which runs in a separate task worker, added fetches without sparing any request.
+
 ## 3.8.1 — 2026-11-24
 
 ### Changed

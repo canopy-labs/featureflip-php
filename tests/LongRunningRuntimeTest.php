@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace Featureflip\Tests;
 
-use Featureflip\{Config, FeatureflipClient};
+use Featureflip\{Config, FeatureflipClient, SharedFeatureflipCore};
 use GuzzleHttp\Psr7\HttpFactory;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\{RequestInterface, ResponseInterface};
 use Psr\Log\{LoggerInterface, NullLogger};
 use PHPUnit\Framework\TestCase;
+use Psr\SimpleCache\CacheInterface;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Psr16Cache;
 
@@ -150,6 +151,45 @@ final class LongRunningRuntimeTest extends TestCase
         $this->assertSame(1, $api->fetches, 'refresh() must honour the poll interval so a tick handler can call it freely');
     }
 
+    /**
+     * The case refresh() exists for: a tick in one process keeps the shared
+     * cache current, and a request in another process adopts that snapshot
+     * instead of fetching (#7000). Octane on Swoole runs ticks in a task
+     * worker, never in the process that serves the request.
+     */
+    public function testAWorkerAdoptsTheSnapshotAnotherProcessFetched(): void
+    {
+        $cache = new Psr16Cache(new ArrayAdapter());
+        $workerApi = new MutableEvalApi();
+        $tickApi = new MutableEvalApi();
+        $worker = $this->core($workerApi, $cache, pollInterval: 4);
+        $tick = $this->core($tickApi, $cache, pollInterval: 4);
+        $this->assertSame(0, $tickApi->fetches, 'It starts from the snapshot the worker cached');
+
+        $tickApi->serve = 'off';
+        sleep(3);
+        $tick->refresh();
+        $this->assertSame(1, $tickApi->fetches, 'refresh() must fetch before the snapshot expires, or a request gets there first');
+
+        sleep(2);   // the worker's own snapshot is now expired, the shared one is not
+
+        $this->assertFalse($worker->evaluateFlag('new-checkout', ['user_id' => 'u'], true)->value);
+        $this->assertSame(1, $workerApi->fetches, 'The request must not pay for a fetch the tick already made');
+    }
+
+    public function testEvaluationsDoNotFetchAheadOfThePollInterval(): void
+    {
+        $api = new MutableEvalApi();
+        $client = $this->client($api, pollInterval: 6);
+
+        sleep(4);
+        $client->boolVariation('new-checkout', ['user_id' => 'u'], false);
+        $this->assertSame(1, $api->fetches, 'Only an explicit refresh() runs early');
+
+        $client->refresh();
+        $this->assertSame(2, $api->fetches);
+    }
+
     // --- Events drain without waiting for shutdown -------------------------
 
     public function testTheQueueFlushesOnceItReachesTheBatchSize(): void
@@ -255,6 +295,23 @@ final class LongRunningRuntimeTest extends TestCase
 
         $this->assertLessThanOrEqual(3, $api->fetches, 'A degraded-but-successful response must not become a per-evaluation fetch loop');
         $this->assertLessThanOrEqual(3, count($logger->lines), 'Nor a per-evaluation log line');
+    }
+
+    /** An early refresh() is due before the store expires, so "not expired" alone would release the claim. */
+    public function testARefusedPublishDoesNotRefetchOnEveryEarlyRefresh(): void
+    {
+        $api = new MutableEvalApi();
+        $client = $this->client($api, pollInterval: 6);
+        $api->serveNoFlags = true;
+        $api->fetches = 0;
+
+        sleep(3);
+        for ($i = 0; $i < 100; $i++) {
+            $client->refresh();
+        }
+
+        $this->assertGreaterThanOrEqual(1, $api->fetches);
+        $this->assertLessThanOrEqual(2, $api->fetches);
     }
 
     public function testASingleEventBatchSizeDoesNotRunAway(): void
@@ -380,6 +437,24 @@ final class LongRunningRuntimeTest extends TestCase
         $processor = (new \ReflectionProperty($core::class, 'eventProcessor'))->getValue($core);
 
         return $processor->queueSize();
+    }
+
+    /** A core of its own, standing in for another process: get() would hand back the cached one. */
+    private function core(MutableEvalApi $api, CacheInterface $cache, int $pollInterval): SharedFeatureflipCore
+    {
+        $factory = new HttpFactory();
+
+        return SharedFeatureflipCore::create('shared-key', new Config(
+            baseUrl: 'http://eval.test',
+            pollInterval: $pollInterval,
+            flushInterval: 100000,
+            flushBatchSize: 100000,
+            cache: $cache,
+            httpClient: $api->withFactory($factory),
+            requestFactory: $factory,
+            streamFactory: $factory,
+            logger: new NullLogger(),
+        ));
     }
 
     private function client(

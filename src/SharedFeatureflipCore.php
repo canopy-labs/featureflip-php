@@ -151,8 +151,11 @@ final class SharedFeatureflipCore
      * and the rest read the refreshed store; when the API is unreachable the
      * backoff caps attempts at one per poll interval across every worker,
      * rather than one per evaluation.
+     *
+     * @param bool $early Refresh from half the poll interval on, rather than
+     *                    at expiry. Only the explicit refresh() asks for this.
      */
-    private function refreshIfStale(): void
+    private function refreshIfStale(bool $early = false): void
     {
         if ($this->store === null || $this->poller === null) {
             return;
@@ -161,7 +164,7 @@ final class SharedFeatureflipCore
         // Fresh configuration: one integer comparison against an in-memory
         // timestamp, and nothing else. This is the overwhelmingly common case
         // and it must never touch the cache.
-        if (!$this->store->isExpired()) {
+        if (!$this->isRefreshDue($this->store, $early)) {
             return;
         }
 
@@ -190,6 +193,16 @@ final class SharedFeatureflipCore
         // unclaimed slot, and recurse until the process dies.
         $this->nextRefreshCheckAt = $now + 1;
 
+        // Another process may have fetched since this one last looked: a
+        // sibling worker, or an Octane tick, which Swoole runs in a task
+        // worker. Its snapshot costs one cache read instead of a fetch (#7000).
+        $this->store->reloadFromCache();
+        if (!$this->isRefreshDue($this->store, $early)) {
+            $this->nextRefreshCheckAt = null;
+
+            return;
+        }
+
         try {
             $this->poller->fetch();
 
@@ -198,7 +211,7 @@ final class SharedFeatureflipCore
             // flags (#2258), which leaves the store stale — releasing here
             // would make the next evaluation retry immediately, and the one
             // after that, for as long as the evaluation API kept answering.
-            if (!$this->store->isExpired()) {
+            if (!$this->isRefreshDue($this->store, $early)) {
                 $this->nextRefreshCheckAt = null;
             }
         } catch (\Throwable $e) {
@@ -216,6 +229,17 @@ final class SharedFeatureflipCore
                     : ' - serving the last known good configuration'),
             );
         }
+    }
+
+    /**
+     * The answer changes across a fetch: the poller and the shared cache both
+     * write this same store, so asking again after either is load-bearing.
+     *
+     * @phpstan-impure
+     */
+    private function isRefreshDue(FlagStore $store, bool $early): bool
+    {
+        return $early ? $store->isEarlyRefreshDue() : $store->isExpired();
     }
 
     /**
@@ -269,14 +293,16 @@ final class SharedFeatureflipCore
      * The evaluation path does this by itself, so calling this is optional. It
      * exists for persistent workers that would rather the fetch happened
      * *between* requests than inside one — an Octane tick listener or a
-     * RoadRunner worker loop — so no user's request ever pays for it.
+     * RoadRunner worker loop. The process calling this need not be the one
+     * serving requests: the others adopt the result from the shared cache.
      *
-     * Honours the poll interval and the failure backoff, exactly as the
-     * automatic path does, which makes it safe to call on a tight tick.
+     * Fetches from half the poll interval on, so a tick gets there before the
+     * evaluation path would, and honours the failure backoff. It is safe to
+     * call on a tight tick.
      */
     public function refresh(): void
     {
-        $this->refreshIfStale();
+        $this->refreshIfStale(early: true);
     }
 
     public function acquire(): bool

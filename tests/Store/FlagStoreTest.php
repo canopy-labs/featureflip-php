@@ -118,4 +118,66 @@ final class FlagStoreTest extends TestCase
         $this->assertArrayHasKey('flag-a', $all);
         $this->assertArrayHasKey('flag-b', $all);
     }
+
+    // --- Adopting a snapshot another process wrote (#7000) ------------------
+
+    public function testReloadAdoptsANewerSnapshot(): void
+    {
+        [$cache, $store] = $this->storeWithCachedSnapshot(fetchedAt: time() - 60);
+        $this->rewriteFetchedAt($cache, time());
+
+        $this->assertTrue($store->isExpired());
+        $store->reloadFromCache();
+        $this->assertFalse($store->isExpired());
+    }
+
+    public function testReloadIgnoresAnOlderSnapshot(): void
+    {
+        [$cache, $store] = $this->storeWithCachedSnapshot(fetchedAt: time());
+        $this->rewriteFetchedAt($cache, time() - 60);
+
+        $store->reloadFromCache();
+        $this->assertFalse($store->isExpired(), 'An older snapshot must not replace the one held');
+    }
+
+    /**
+     * A host whose clock runs ahead stamps snapshots in the future. Adopting
+     * one would read as fresh until this clock caught up, so flag changes
+     * would stop arriving for the length of the skew.
+     */
+    public function testReloadIgnoresASnapshotFromTheFuture(): void
+    {
+        [$cache, $store] = $this->storeWithCachedSnapshot(fetchedAt: time() - 60);
+        $this->rewriteFetchedAt($cache, time() + 3600);
+
+        $store->reloadFromCache();
+        $this->assertTrue($store->isExpired());
+    }
+
+    public function testAnEarlyRefreshIsDueFromHalfThePollInterval(): void
+    {
+        [, $young] = $this->storeWithCachedSnapshot(fetchedAt: time() - 10);
+        [, $old] = $this->storeWithCachedSnapshot(fetchedAt: time() - 20);
+
+        $this->assertFalse($young->isEarlyRefreshDue());
+        $this->assertTrue($old->isEarlyRefreshDue());
+        $this->assertFalse($old->isExpired());
+    }
+
+    /** @return array{\Psr\SimpleCache\CacheInterface, FlagStore} */
+    private function storeWithCachedSnapshot(int $fetchedAt): array
+    {
+        $cache = new \Symfony\Component\Cache\Psr16Cache(new \Symfony\Component\Cache\Adapter\ArrayAdapter());
+        (new FlagStore($cache, 'hash', 30))->putAll([], []);
+        $this->rewriteFetchedAt($cache, $fetchedAt);
+
+        return [$cache, new FlagStore($cache, 'hash', 30)];
+    }
+
+    private function rewriteFetchedAt(\Psr\SimpleCache\CacheInterface $cache, int $fetchedAt): void
+    {
+        $snapshot = $cache->get('featureflip_flags_hash_snapshot');
+        $this->assertIsArray($snapshot);
+        $cache->set('featureflip_flags_hash_snapshot', ['fetchedAt' => $fetchedAt] + $snapshot);
+    }
 }

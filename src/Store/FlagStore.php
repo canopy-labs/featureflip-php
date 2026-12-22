@@ -143,6 +143,35 @@ final class FlagStore
     }
 
     /**
+     * True once an explicit refresh() should fetch: from half the poll
+     * interval on, ahead of isExpired().
+     *
+     * A tick that waited for expiry would race the requests it exists to
+     * spare, since the first evaluation after expiry fetches inline. Three
+     * ticks per poll interval land one in this window with time to fetch.
+     */
+    public function isEarlyRefreshDue(): bool
+    {
+        if (!$this->loaded || $this->fetchedAt === null) {
+            return true;
+        }
+
+        return (time() - $this->fetchedAt) >= intdiv($this->ttl + 1, 2);
+    }
+
+    /**
+     * Adopt the shared snapshot if another process has published a newer one.
+     *
+     * A persistent worker reads the cache at construction and then keeps its
+     * own copy, so without this each worker refetches a configuration that a
+     * sibling, or an Octane tick in a task worker, has already stored (#7000).
+     */
+    public function reloadFromCache(): void
+    {
+        $this->loadFromCache(onlyIfNewer: true);
+    }
+
+    /**
      * True while a recently-failed refresh is still backing off.
      *
      * Without this every request re-dials a down evaluation API inline, on the
@@ -212,7 +241,7 @@ final class FlagStore
      * and is simply not found here; those entries carried a TTL and age out on
      * their own, and the first successful fetch republishes in the new shape.
      */
-    private function loadFromCache(): void
+    private function loadFromCache(bool $onlyIfNewer = false): void
     {
         // The cache is the host's, and a host cache can be down: Laravel's
         // database store before `migrate` has run, a Redis store with Redis
@@ -228,6 +257,17 @@ final class FlagStore
 
         if (!is_array($snapshot) || !isset($snapshot['flags'], $snapshot['segments'])) {
             return;
+        }
+
+        if ($onlyIfNewer) {
+            $fetchedAt = (int) ($snapshot['fetchedAt'] ?? 0);
+
+            // A timestamp ahead of this clock comes from a host whose clock
+            // runs fast. Adopting it would read as fresh until this clock
+            // caught up, so flag changes would stop arriving meanwhile.
+            if ($fetchedAt <= ($this->fetchedAt ?? 0) || $fetchedAt > time()) {
+                return;
+            }
         }
 
         // Parsing a *cached* snapshot can fail for the same reasons parsing a
